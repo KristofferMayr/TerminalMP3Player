@@ -34,9 +34,15 @@ cmake --build build
 | Taste     | Aktion                          |
 |-----------|---------------------------------|
 | ↑ / ↓     | Song auswählen                  |
+| Tab       | Zwischen Songliste und Playlist wechseln |
 | Enter     | Ausgewählten Song abspielen     |
+| `a`       | Song zur Playlist hinzufügen    |
+| `d` / Entf| Eintrag aus der Playlist entfernen |
+| `n` / `p` | Nächster / vorheriger Song (bricht am Listenende um) |
 | Leertaste | Pause / Weiter                  |
 | `s`       | Stopp (zurück auf 0:00)         |
 | ← / →     | 5 Sekunden zurück / vor spulen  |
 | `+` / `-` | Lautstärke lauter / leiser      |
 | `q`       | Beenden                         |
+
+Nach dem Songende startet automatisch der nächste Song, nach dem letzten ist Schluss. Wurde der Song aus der Playlist gestartet, geht es in der Playlist weiter, sonst in der Songliste.

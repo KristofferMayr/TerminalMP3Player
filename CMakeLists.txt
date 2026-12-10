@@ -14,6 +14,7 @@ add_executable(tmp3
     src/audio/player.c
     src/library/library.c
     src/library/id3.c
+    src/library/playlist.c
     src/ui/ui.c
 )
 

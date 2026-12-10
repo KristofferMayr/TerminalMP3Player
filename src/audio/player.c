@@ -12,14 +12,18 @@
 
 #define OUTPUT_LATENCY 0.1 // Sekunden, mit weniger ruckelt es unter PipeWire
 
-static mp3dec_ex_t decoder;
-static int file_open = 0;
+// zwei Decoder: einer spielt, im anderen wartet der naechste Song
+static mp3dec_ex_t decoders[2];
+static int file_open[2] = {0, 0};
 static PaStream *stream = NULL;
 static player_state state = PLAYER_STOPPED;
 
 // werden auch im Audio-Thread benutzt, deshalb atomic
-static atomic_ullong position = 0; // in Samples
-static atomic_int volume = 100;    // 0 - 100
+static atomic_int current = 0;      // welcher Decoder gerade spielt
+static atomic_int next_ready = 0;   // im anderen Decoder ist ein Song vorgeladen
+static atomic_int song_changed = 0; // Callback ist zum vorgeladenen Song gewechselt
+static atomic_ullong position = 0;  // in Samples
+static atomic_int volume = 100;     // 0 - 100
 
 /* PortAudio ruft das auf, wenn neue Samples gebraucht werden */
 static int audio_callback(const void *input, void *output, unsigned long frames,
@@ -31,8 +35,17 @@ static int audio_callback(const void *input, void *output, unsigned long frames,
     (void)user_data;
 
     mp3d_sample_t *out = output;
-    size_t wanted = frames * decoder.info.channels;
-    size_t got = mp3dec_ex_read(&decoder, out, wanted);
+    mp3dec_ex_t *dec = &decoders[current];
+    size_t wanted = frames * dec->info.channels;
+    size_t got = mp3dec_ex_read(dec, out, wanted);
+
+    // Song aus -> direkt mit dem naechsten weitermachen, falls vorgeladen
+    if (got < wanted && atomic_exchange(&next_ready, 0)) {
+        current = 1 - current;
+        song_changed = 1;
+        dec = &decoders[current];
+        got += mp3dec_ex_read(dec, out + got, wanted - got);
+    }
 
     int vol = volume;
     for (size_t i = 0; i < got; i++)
@@ -40,7 +53,7 @@ static int audio_callback(const void *input, void *output, unsigned long frames,
 
     // Rest mit Stille fuellen
     memset(out + got, 0, (wanted - got) * sizeof(mp3d_sample_t));
-    position = decoder.cur_sample;
+    position = dec->cur_sample;
 
     if (got < wanted)
         return paComplete; // Song zu Ende
@@ -64,17 +77,40 @@ int player_init(void) {
     return 0;
 }
 
-/* aktuellen Stream und Datei schliessen */
+/* einen der beiden Decoder schliessen */
+static void close_decoder(int i) {
+    if (file_open[i]) {
+        mp3dec_ex_close(&decoders[i]);
+        file_open[i] = 0;
+    }
+}
+
+/* mp3 in Decoder i oeffnen, -1 wenn es keine echte mp3 ist */
+static int open_decoder(int i, const char *path) {
+    if (mp3dec_ex_open(&decoders[i], path, MP3D_SEEK_TO_SAMPLE) != 0)
+        return -1;
+    file_open[i] = 1;
+
+    // kein einziger mp3 frame gefunden
+    if (decoders[i].samples == 0) {
+        close_decoder(i);
+        return -1;
+    }
+    return 0;
+}
+
+/* aktuellen Stream und beide Dateien schliessen */
 static void close_song(void) {
     if (stream != NULL) {
         Pa_AbortStream(stream);
         Pa_CloseStream(stream);
         stream = NULL;
     }
-    if (file_open) {
-        mp3dec_ex_close(&decoder);
-        file_open = 0;
-    }
+    close_decoder(0);
+    close_decoder(1);
+    current = 0;
+    next_ready = 0;
+    song_changed = 0;
     state = PLAYER_STOPPED;
     position = 0;
 }
@@ -89,19 +125,12 @@ void player_close(void) {
 int player_play(const char *path) {
     close_song();
 
-    if (mp3dec_ex_open(&decoder, path, MP3D_SEEK_TO_SAMPLE) != 0)
+    if (open_decoder(0, path) != 0)
         return -1;
-    file_open = 1;
-
-    // kein einziger mp3 frame gefunden -> keine echte mp3
-    if (decoder.samples == 0) {
-        close_song();
-        return -1;
-    }
 
     PaStreamParameters params;
     params.device = Pa_GetDefaultOutputDevice();
-    params.channelCount = decoder.info.channels;
+    params.channelCount = decoders[0].info.channels;
     params.sampleFormat = paInt16;
     params.suggestedLatency = OUTPUT_LATENCY;
     params.hostApiSpecificStreamInfo = NULL;
@@ -111,7 +140,7 @@ int player_play(const char *path) {
         return -1;
     }
 
-    PaError err = Pa_OpenStream(&stream, NULL, &params, decoder.info.hz,
+    PaError err = Pa_OpenStream(&stream, NULL, &params, decoders[0].info.hz,
                                 paFramesPerBufferUnspecified, paNoFlag, audio_callback, NULL);
     if (err != paNoError) {
         stream = NULL;
@@ -125,6 +154,38 @@ int player_play(const char *path) {
     }
 
     state = PLAYER_PLAYING;
+    return 0;
+}
+
+/* vorgeladenen Song wieder verwerfen */
+void player_clear_next(void) {
+    // exchange, damit der Callback ihn nicht gleichzeitig uebernimmt
+    if (atomic_exchange(&next_ready, 0))
+        close_decoder(1 - current);
+}
+
+/* naechsten Song vorladen, damit er ohne Pause anschliesst
+   -1 wenn das nicht geht (Fehler oder andere Samplerate/Kanaele) */
+int player_set_next(const char *path) {
+    player_clear_next();
+
+    // Wechsel noch nicht von player_update verarbeitet, alter Decoder noch offen
+    if (stream == NULL || song_changed)
+        return -1;
+
+    int cur = current;
+    int other = 1 - cur;
+    if (open_decoder(other, path) != 0)
+        return -1;
+
+    // der Stream laeuft mit dem Format vom aktuellen Song weiter
+    if (decoders[other].info.hz != decoders[cur].info.hz ||
+        decoders[other].info.channels != decoders[cur].info.channels) {
+        close_decoder(other);
+        return -1;
+    }
+
+    next_ready = 1;
     return 0;
 }
 
@@ -149,19 +210,27 @@ void player_stop(void) {
         return;
 
     Pa_AbortStream(stream);
-    mp3dec_ex_seek(&decoder, 0);
+    mp3dec_ex_seek(&decoders[current], 0);
     state = PLAYER_STOPPED;
     position = 0;
 }
 
-/* regelmaessig aufrufen, merkt wenn der Song fertig ist */
-void player_update(void) {
+/* regelmaessig aufrufen, merkt Songwechsel und Songende */
+player_event player_update(void) {
+    if (song_changed) {
+        close_decoder(1 - current); // der alte Song
+        song_changed = 0;
+        return PLAYER_EVENT_NEXT;
+    }
+
     if (state == PLAYER_PLAYING && Pa_IsStreamActive(stream) == 0) {
         Pa_StopStream(stream);
-        mp3dec_ex_seek(&decoder, 0);
+        mp3dec_ex_seek(&decoders[current], 0);
         state = PLAYER_STOPPED;
         position = 0;
+        return PLAYER_EVENT_END;
     }
+    return PLAYER_EVENT_NONE;
 }
 
 /* um seconds vor (+) oder zurueck (-) spulen, nicht ueber Anfang/Ende hinaus */
@@ -169,20 +238,21 @@ void player_seek(double seconds) {
     if (state == PLAYER_STOPPED)
         return;
 
+    // waehrend dem Abspielen darf der Callback nicht gleichzeitig lesen
+    if (state == PLAYER_PLAYING)
+        Pa_AbortStream(stream);
+
     // in Frames rechnen, ein Frame = ein Sample pro Kanal
-    long long frame = (long long)((player_get_position() + seconds) * decoder.info.hz);
-    long long last_frame = decoder.samples / decoder.info.channels;
+    mp3dec_ex_t *dec = &decoders[current];
+    long long frame = (long long)((player_get_position() + seconds) * dec->info.hz);
+    long long last_frame = dec->samples / dec->info.channels;
     if (frame < 0)
         frame = 0;
     if (frame > last_frame)
         frame = last_frame;
 
-    // waehrend dem Abspielen darf der Callback nicht gleichzeitig lesen
-    if (state == PLAYER_PLAYING)
-        Pa_AbortStream(stream);
-
-    mp3dec_ex_seek(&decoder, frame * decoder.info.channels);
-    position = frame * decoder.info.channels;
+    mp3dec_ex_seek(dec, frame * dec->info.channels);
+    position = frame * dec->info.channels;
 
     if (state == PLAYER_PLAYING)
         Pa_StartStream(stream);
@@ -209,14 +279,16 @@ int player_get_volume(void) {
 
 /* Position in Sekunden */
 double player_get_position(void) {
-    if (!file_open)
+    mp3dec_ex_t *dec = &decoders[current];
+    if (!file_open[current])
         return 0;
-    return (double)position / decoder.info.hz / decoder.info.channels;
+    return (double)position / dec->info.hz / dec->info.channels;
 }
 
 /* Laenge vom Song in Sekunden */
 double player_get_duration(void) {
-    if (!file_open)
+    mp3dec_ex_t *dec = &decoders[current];
+    if (!file_open[current])
         return 0;
-    return (double)decoder.samples / decoder.info.hz / decoder.info.channels;
+    return (double)dec->samples / dec->info.hz / dec->info.channels;
 }
