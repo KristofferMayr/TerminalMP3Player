@@ -36,7 +36,9 @@ cmake --build build
 | ↑ / ↓     | Song auswählen                  |
 | Tab       | Zwischen Songliste und Playlist wechseln |
 | Enter     | Ausgewählten Song abspielen     |
-| `a`       | Song zur Playlist hinzufügen    |
+| `c`       | Neue Playlist anlegen (Name eintippen, Enter) |
+| `l`       | Zur nächsten Playlist wechseln  |
+| `a`       | Song zur angezeigten Playlist hinzufügen |
 | `d` / Entf| Eintrag aus der Playlist entfernen |
 | `n` / `p` | Nächster / vorheriger Song (bricht am Listenende um) |
 | Leertaste | Pause / Weiter                  |
@@ -46,3 +48,16 @@ cmake --build build
 | `q`       | Beenden                         |
 
 Nach dem Songende startet automatisch der nächste Song, nach dem letzten ist Schluss. Wurde der Song aus der Playlist gestartet, geht es in der Playlist weiter, sonst in der Songliste.
+
+### Playlists
+
+Jede Playlist ist ein eigener Ordner unter `<musikordner>/playlists/` und bleibt nach dem Beenden erhalten. Beim Hinzufügen wird die MP3 in den Ordner kopiert, die Nummer vorne im Dateinamen legt die Reihenfolge fest:
+
+```
+~/Musik/playlists/Rock/
+├── 001_lied_a.mp3
+├── 002_lied_b.mp3
+└── 003_lied_c.mp3
+```
+
+Beim Entfernen wird die Kopie gelöscht und der Rest neu durchnummeriert. Ein Playlist-Ordner kann auch direkt gestartet werden: `./build/tmp3 ~/Musik/playlists/Rock`.

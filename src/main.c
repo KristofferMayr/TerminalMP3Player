@@ -30,7 +30,7 @@ int main(int argc, char *argv[]) {
     }
 
     ui_init();
-    app_run(&lib);
+    app_run(&lib, argv[1]);
     ui_close();
 
     player_close();

@@ -18,6 +18,7 @@ int player_init(void);
 void player_close(void);
 
 int player_play(const char *path);
+void player_unload(void);
 void player_toggle_pause(void);
 void player_stop(void);
 player_event player_update(void);

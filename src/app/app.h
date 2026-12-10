@@ -3,6 +3,6 @@
 
 #include "library/library.h"
 
-void app_run(const library *lib);
+void app_run(const library *lib, const char *music_dir);
 
 #endif

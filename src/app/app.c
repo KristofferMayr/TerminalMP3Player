@@ -10,35 +10,31 @@
 #define VOLUME_STEP 5 // Prozent
 
 static const library *lib;
-static playlist list = {NULL, 0};
+static playlists all;
+static int shown = -1; // angezeigte Playlist, -1 = es gibt keine
 
-static int from_playlist = 0; // spielt gerade aus der Playlist?
+static int playing_list = -1; // -1 = spielt aus der Songliste, sonst Index der Playlist
 static int playing_pos = -1;  // Position in der Liste, aus der gespielt wird, -1 = nichts
 static const char *message = "";
 
-/* Laenge der Liste, aus der gerade gespielt wird */
-static int play_list_count(void) {
-    return from_playlist ? list.count : lib->count;
-}
-
-/* Bibliotheks-Index vom Song an pos in der aktuellen Liste */
-static int song_at(int pos) {
-    return from_playlist ? list.songs[pos] : pos;
+/* Songs der Liste, aus der gerade gespielt wird */
+static const library *source(void) {
+    return playing_list < 0 ? lib : &all.lists[playing_list].songs;
 }
 
 /* naechsten Song schon vorladen, nach dem letzten kommt nichts */
 static void preload_next(void) {
     int next = playing_pos + 1;
-    if (playing_pos >= 0 && next < play_list_count())
-        player_set_next(lib->songs[song_at(next)].path);
+    if (playing_pos >= 0 && next < source()->count)
+        player_set_next(source()->songs[next].path);
     else
         player_clear_next();
 }
 
-/* Song an pos aus Songliste oder Playlist starten */
-static void start(int use_playlist, int pos) {
-    from_playlist = use_playlist;
-    if (player_play(lib->songs[song_at(pos)].path) == 0) {
+/* Song an pos starten, list_index -1 = Songliste, sonst Playlist */
+static void start(int list_index, int pos) {
+    playing_list = list_index;
+    if (player_play(source()->songs[pos].path) == 0) {
         playing_pos = pos;
         message = "";
         preload_next();
@@ -52,8 +48,8 @@ static void start(int use_playlist, int pos) {
 static void skip(int direction) {
     if (playing_pos < 0)
         return;
-    int count = play_list_count();
-    start(from_playlist, (playing_pos + direction + count) % count);
+    int count = source()->count;
+    start(playing_list, (playing_pos + direction + count) % count);
 }
 
 /* Meldungen vom Player verarbeiten (US-09) */
@@ -62,44 +58,93 @@ static void handle_player_event(player_event event) {
         playing_pos++;
         preload_next();
     } else if (event == PLAYER_EVENT_END && playing_pos >= 0 &&
-               playing_pos + 1 < play_list_count()) {
+               playing_pos + 1 < source()->count) {
         // konnte nicht vorgeladen werden (z.B. andere Samplerate), also normal starten
-        start(from_playlist, playing_pos + 1);
+        start(playing_list, playing_pos + 1);
     }
 }
 
-/* Playlist-Eintrag entfernen und die Abspielposition anpassen */
-static void remove_entry(int pos) {
-    if (from_playlist && playing_pos >= 0) {
-        if (pos < playing_pos) {
-            playing_pos--;
-        } else if (pos == playing_pos) {
-            // Song spielt fertig, danach geht es in der Songliste weiter
-            from_playlist = 0;
-            playing_pos = list.songs[pos];
-        }
+/* ausgewaehlten Song in die angezeigte Playlist kopieren */
+static void add_song(int song_index) {
+    if (shown < 0) {
+        message = "Zuerst mit c eine Playlist anlegen";
+        return;
     }
-    playlist_remove(&list, pos);
-    preload_next(); // der naechste Song kann sich geaendert haben
+    if (playlist_add(&all.lists[shown], &lib->songs[song_index]) != 0) {
+        message = "Fehler: Song konnte nicht in die Playlist kopiert werden";
+        return;
+    }
+    message = "";
+    if (playing_list == shown)
+        preload_next(); // war der letzte Song, jetzt gibt es einen naechsten
+}
+
+/* Eintrag aus der angezeigten Playlist loeschen und die Abspielposition anpassen */
+static void remove_entry(int pos) {
+    if (playlist_remove(&all.lists[shown], pos) != 0) {
+        message = "Fehler: Datei konnte nicht gelöscht werden";
+        return;
+    }
+    message = "";
+    if (playing_list != shown || playing_pos < 0)
+        return;
+
+    int count = all.lists[shown].songs.count;
+    if (pos < playing_pos) {
+        playing_pos--;
+        preload_next();
+    } else if (pos == playing_pos) {
+        // laufende Datei ist weg -> mit dem nachgerueckten Song weiter
+        if (count > 0) {
+            start(shown, pos % count);
+        } else {
+            player_unload();
+            playing_pos = -1;
+        }
+    } else {
+        preload_next(); // der naechste Song kann sich geaendert haben
+    }
+}
+
+/* Namen eintippen lassen und neue Playlist anlegen */
+static void create_playlist(void) {
+    char name[64];
+    if (ui_read_text("Name der neuen Playlist (leer = abbrechen): ", name, sizeof(name)) != 0)
+        return;
+
+    int index = playlist_create(&all, name);
+    if (index < 0) {
+        message = "Fehler: Playlist konnte nicht angelegt werden (Name ungültig oder schon vergeben)";
+        return;
+    }
+    shown = index;
+    message = "";
 }
 
 /* Hauptschleife: Taste lesen, Player steuern, neu zeichnen */
-void app_run(const library *all_songs) {
+void app_run(const library *all_songs, const char *music_dir) {
     lib = all_songs;
-    ui_view view = {0, 0, 0, -1, -1, ""};
+    playlists_load(&all, music_dir);
+    if (all.count > 0)
+        shown = 0;
+
+    ui_view view = {0, 0, 0, -1, -1, NULL, ""};
     int running = 1;
 
     while (running) {
         handle_player_event(player_update());
 
-        view.playing_song = playing_pos >= 0 ? song_at(playing_pos) : -1;
-        view.playing_entry = from_playlist ? playing_pos : -1;
+        view.playing_song = playing_list < 0 ? playing_pos : -1;
+        view.playing_entry = playing_list >= 0 && playing_list == shown ? playing_pos : -1;
+        view.now_playing = playing_pos >= 0 ? &source()->songs[playing_pos] : NULL;
         view.message = message;
-        ui_draw(lib, &list, &view);
+        ui_draw(lib, &all, shown, &view);
 
         // Auswahl der gerade aktiven Liste
         int *selected = view.focus_playlist ? &view.selected_entry : &view.selected_song;
-        int count = view.focus_playlist ? list.count : lib->count;
+        int count = lib->count;
+        if (view.focus_playlist)
+            count = shown >= 0 ? all.lists[shown].songs.count : 0;
 
         int key = getch();
         switch (key) {
@@ -117,21 +162,28 @@ void app_run(const library *all_songs) {
         case '\n':
         case KEY_ENTER:
             if (count > 0)
-                start(view.focus_playlist, *selected);
+                start(view.focus_playlist ? shown : -1, *selected);
             break;
         case 'a':
-            if (!view.focus_playlist) {
-                playlist_add(&list, view.selected_song);
-                if (from_playlist)
-                    preload_next();
-            }
+            if (!view.focus_playlist)
+                add_song(view.selected_song);
             break;
         case 'd':
         case KEY_DC:
-            if (view.focus_playlist && list.count > 0) {
+            if (view.focus_playlist && count > 0) {
                 remove_entry(view.selected_entry);
-                if (view.selected_entry >= list.count && view.selected_entry > 0)
+                if (view.selected_entry >= count - 1 && view.selected_entry > 0)
                     view.selected_entry--;
+            }
+            break;
+        case 'c':
+            create_playlist();
+            view.selected_entry = 0;
+            break;
+        case 'l':
+            if (all.count > 0) {
+                shown = (shown + 1) % all.count;
+                view.selected_entry = 0;
             }
             break;
         case 'n':
@@ -164,5 +216,5 @@ void app_run(const library *all_songs) {
         }
     }
 
-    playlist_free(&list);
+    playlists_free(&all);
 }

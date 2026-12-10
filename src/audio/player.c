@@ -157,6 +157,11 @@ int player_play(const char *path) {
     return 0;
 }
 
+/* Song ganz entladen, z.B. wenn die Datei geloescht wurde */
+void player_unload(void) {
+    close_song();
+}
+
 /* vorgeladenen Song wieder verwerfen */
 void player_clear_next(void) {
     // exchange, damit der Callback ihn nicht gleichzeitig uebernimmt
